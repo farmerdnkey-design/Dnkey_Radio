@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import random
 import sys
 import threading
 from datetime import datetime
@@ -15,6 +14,8 @@ from config_loader import ConfigError, load_config
 from runtime_paths import BASE_DIR, MUSIC_ROOT
 from music_library import FolderMusicLibrary, SUPPORTED_FORMATS, song_title
 from audio_engine import BackgroundDurationCache, CrossfadeAudioEngine, get_audio_duration
+from voice_manager import VoiceManager
+from playback_controller import PlaybackController, PlaybackError
 
 
 # ============================================================
@@ -129,12 +130,14 @@ def get_state(guild_id):
     return guild_states[guild_id]
 
 
+voice_manager = VoiceManager(
+    bot, get_state=get_state, log=log, radio_name=RADIO_NAME,
+    max_instances=MAX_VOICE_INSTANCES, empty_timeout=EMPTY_CHANNEL_TIMEOUT,
+)
+
+
 def active_voice_instances():
-    return sum(
-        1
-        for voice_client in bot.voice_clients
-        if voice_client.is_connected()
-    )
+    return voice_manager.active_count()
 
 
 # ============================================================
@@ -186,37 +189,11 @@ duration_cache = BackgroundDurationCache(lambda path: get_audio_duration(path, l
 
 
 def current_mode_name(state):
-    stations = state["stations"]
-    if not stations:
-        return "None"
-    if len(stations) == 1:
-        return station_display_name(stations[0])
-    return "Mix: " + " + ".join(station_display_name(key) for key in stations)
+    return playback_controller.mode_name(state)
 
 
 def pop_next_track(guild_id):
-    state = get_state(guild_id)
-
-    with state["lock"]:
-        if state["queue"]:
-            filepath = state["queue"].pop(0)
-        elif not state["playlist"]:
-            return None
-        else:
-            if state["current_index"] >= len(state["playlist"]):
-                random.shuffle(state["playlist"])
-                if len(state["playlist"]) > 1 and state["playlist"][0] == state["current_song"]:
-                    state["playlist"][0], state["playlist"][1] = state["playlist"][1], state["playlist"][0]
-                log(f"Guild {guild_id}: playlist reshuffled.")
-                state["current_index"] = 0
-            filepath = state["playlist"][state["current_index"]]
-            state["current_index"] += 1
-        index = state["current_index"]
-        upcoming = state["queue"][:3] + state["playlist"][index:index + 3]
-
-    # Prefetch metadata only. Never consume queue entries ahead of playback.
-    duration_cache.prefetch([filepath, *upcoming])
-    return filepath
+    return playback_controller.pop_next_track(guild_id)
 
 
 # ============================================================
@@ -241,187 +218,29 @@ class CrossfadeAudioSource(CrossfadeAudioEngine, discord.AudioSource):
 
 
 # ============================================================
-# VOICE CONNECTION
+# SHARED PLAYBACK SERVICE
 # ============================================================
 
-async def ensure_voice_connection(ctx):
-    if ctx.guild is None:
-        await bot_message(ctx, "❌ Radio commands must be used inside a server.")
-        return None
-
-    if not ctx.author.voice or not ctx.author.voice.channel:
-        await bot_message(
-            ctx,
-            f"❌ Join the voice channel you want {RADIO_NAME} to play in first.",
-        )
-        return None
-
-    target_channel = ctx.author.voice.channel
-    voice_client = ctx.guild.voice_client
-
-    if voice_client:
-        if voice_client.channel != target_channel:
-            await bot_message(ctx, "❌ Join the radio's current voice channel first.")
-            return None
-        if voice_client.is_connected():
-            try:
-                await wait_for_voice_audio(voice_client)
-                return voice_client
-            except VoiceReadinessError as error:
-                log(f"Guild {ctx.guild.id}: existing voice connection not ready: {error}")
-                if voice_client.is_playing() or voice_client.is_paused():
-                    await bot_message(ctx, "❌ Voice encryption is not ready. Try again shortly.")
-                    return None
-        await voice_client.disconnect(force=True)
-
-    if active_voice_instances() >= MAX_VOICE_INSTANCES:
-        await bot_message(
-            ctx,
-            f"❌ All **{MAX_VOICE_INSTANCES}** radio voice slots are currently in use.",
-        )
-        return None
-
-    # A completed transport handshake does not guarantee DAVE is ready.
-    # Retry a failed readiness check once, never send unready audio.
-    for attempt in (1, 2):
-        log(f"Voice connection attempt {attempt}/2 for guild {ctx.guild.id}.")
-        voice_client = await target_channel.connect(self_deaf=True, timeout=30.0)
-        try:
-            await wait_for_voice_audio(voice_client)
-            return voice_client
-        except VoiceReadinessError as error:
-            log(f"Guild {ctx.guild.id}: {error}")
-            await voice_client.disconnect(force=True)
-            if attempt == 1:
-                await asyncio.sleep(2)
-            else:
-                await bot_message(ctx, "❌ Discord voice encryption was not ready after two attempts. "
-                                  "Check dnkey_radio.log for DAVE diagnostics.")
-                return None
-        except Exception:
-            await voice_client.disconnect(force=True)
-            raise
+playback_controller = PlaybackController(
+    get_state=get_state, library=library, voice_manager=voice_manager,
+    source_factory=CrossfadeAudioSource, prefetch=duration_cache.prefetch,
+    is_voice_channel=lambda channel: isinstance(channel, discord.VoiceChannel), log=log,
+)
 
 
-class VoiceReadinessError(RuntimeError):
-    pass
-
-
-async def wait_for_voice_audio(voice, timeout=30.0):
-    """Wait for the installed discord.py DAVE readiness flag before playback."""
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    deadline = started + timeout
-    previous = None
-    while True:
-        if not voice.is_connected():
-            raise VoiceReadinessError("Discord disconnected before playback could start.")
-        connection = getattr(voice, "_connection", None)
-        if not hasattr(connection, "dave_protocol_version") or not hasattr(connection, "can_encrypt"):
-            raise VoiceReadinessError("DAVE readiness API unavailable; check discord.py[voice] version.")
-        protocol = connection.dave_protocol_version
-        ready = bool(connection.can_encrypt)
-        session = getattr(connection, "dave_session", None)
-        status = (protocol, session is not None, ready)
-        if status != previous:
-            log(f"DAVE status: protocol={protocol}, session_present={status[1]}, "
-                f"can_encrypt={ready}, elapsed={loop.time() - started:.1f}s.")
-            previous = status
-        if ready:
-            log(f"DAVE audio ready after {loop.time() - started:.1f}s.")
-            return
-        if loop.time() >= deadline:
-            raise VoiceReadinessError(
-                f"Discord voice encryption did not become ready after {loop.time() - started:.1f}s "
-                f"(protocol={protocol}, session_present={status[1]}, can_encrypt={ready})."
-            )
-        await asyncio.sleep(0.2)
-
-
-# ============================================================
-# PLAYBACK CONTROL
-# ============================================================
-
-async def begin_playback(guild_id):
-    guild = bot.get_guild(guild_id)
-    if guild is None or guild.voice_client is None:
-        return False
-
-    state = get_state(guild_id)
-    state["stop_requested"] = False
-
+async def start_radio(ctx, station_keys):
     try:
-        source = CrossfadeAudioSource(guild_id)
-    except Exception as error:
-        log(f"Guild {guild_id}: could not create audio source: {error}")
-        return False
-
-    if source.current_source is None:
-        source.cleanup()
-        return False
-
-    state["audio_source"] = source
-
-    def after_playback(error):
-        if error:
-            log(f"Guild {guild_id}: voice playback error: {error}")
-        log(f"Guild {guild_id}: audio player ended (stop_requested={state['stop_requested']}, error={type(error).__name__ if error else 'none'}).")
-        source.cleanup()
-
-    try:
-        guild.voice_client.play(source, after=after_playback)
-    except Exception as error:
-        source.cleanup()
-        log(f"Guild {guild_id}: could not start playback: {error}")
-        return False
-    return True
-
-
-async def start_radio(ctx, station_keys, mode_name):
-    playlist = build_playlist(station_keys)
-    if not playlist:
-        await bot_message(ctx, "❌ No supported music files were found for that station selection.")
+        result = await playback_controller.start(ctx.guild, ctx.author, station_keys)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
         return
-    voice_client = await ensure_voice_connection(ctx)
-    if voice_client is None:
-        return
-
-    state = get_state(ctx.guild.id)
-    state["stop_requested"] = True
-
-    if voice_client.is_playing() or voice_client.is_paused():
-        voice_client.stop()
-        await asyncio.sleep(0.4)
-
-    with state["lock"]:
-        state["playlist"] = playlist
-        state["current_index"] = 0
-        state["current_song"] = None
-        state["stop_requested"] = False
-        state["stations"] = list(station_keys)
-        state["queue"] = []
-
-    started = await begin_playback(ctx.guild.id)
-    if not started:
-        await bot_message(ctx, "❌ Could not start audio playback. Check FFmpeg/FFprobe.")
-        return
-
     fade_text = (
         f" • {CROSSFADE_SECONDS:g}s crossfade"
-        if CROSSFADE_ENABLED and CROSSFADE_SECONDS > 0
-        else ""
+        if CROSSFADE_ENABLED and CROSSFADE_SECONDS > 0 else ""
     )
-
-    await bot_message(
-        ctx,
-        f"📻 **{mode_name}** is ON in **{voice_client.channel.name}** — "
-        f"**{len(playlist)} songs** loaded{fade_text}.",
-    )
-
-    log(
-        f"Guild {ctx.guild.id}: {ctx.author} started {mode_name} "
-        f"in '{voice_client.channel.name}'."
-    )
+    await bot_message(ctx, f"📻 **{result.mode}** is ON in **{result.channel_name}** — "
+                          f"**{result.track_count} songs** loaded{fade_text}.")
+    log(f"Guild {ctx.guild.id}: {ctx.author} started {result.mode} in '{result.channel_name}'.")
 
 
 # ============================================================
@@ -455,49 +274,14 @@ async def on_ready():
         log(f"  !{command.name}")
 
     log("Audio duration cache: background probing enabled.")
+    log("Voice manager: per-server connection locks and listener timers enabled.")
+    log("Playback controller: shared controls and per-server operation locks enabled.")
     log(f"{RADIO_NAME} is ready.")
 
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    if member.bot or member.guild is None:
-        return
-
-    voice_client = member.guild.voice_client
-    if voice_client is None or not voice_client.is_connected():
-        return
-
-    channel = voice_client.channel
-    humans = [person for person in channel.members if not person.bot]
-    if humans:
-        return
-
-    guild_id = member.guild.id
-    log(
-        f"Guild {guild_id}: '{channel.name}' is empty. "
-        f"Waiting {EMPTY_CHANNEL_TIMEOUT} seconds."
-    )
-
-    await asyncio.sleep(EMPTY_CHANNEL_TIMEOUT)
-
-    voice_client = member.guild.voice_client
-    if voice_client is None or not voice_client.is_connected():
-        return
-
-    channel = voice_client.channel
-    humans = [person for person in channel.members if not person.bot]
-    if humans:
-        return
-
-    state = get_state(guild_id)
-    state["stop_requested"] = True
-    state["current_song"] = None
-
-    if voice_client.is_playing() or voice_client.is_paused():
-        voice_client.stop()
-
-    log(f"Guild {guild_id}: no listeners returned; disconnecting.")
-    await voice_client.disconnect()
+    voice_manager.voice_state_changed(member, before, after)
 
 
 @bot.event
@@ -621,7 +405,7 @@ async def radio(ctx, station: str = None):
     except ValueError as error:
         await bot_message(ctx, str(error))
         return
-    await start_radio(ctx, [station], station_display_name(station))
+    await start_radio(ctx, [station])
 
 
 @bot.command(name="mix")
@@ -660,11 +444,9 @@ async def show_queue(ctx):
     if ctx.guild is None:
         return
 
-    state = get_state(ctx.guild.id)
-    with state["lock"]:
-        queued = list(state["queue"])
-        source = state.get("audio_source")
-        transitioning_to = source.next_path if source and source.next_source else None
+    snapshot = playback_controller.snapshot(ctx.guild)
+    queued = snapshot.queue
+    transitioning_to = snapshot.prepared_track
 
     lines = ["🎶 **Upcoming Queue**"]
 
@@ -686,30 +468,23 @@ async def show_queue(ctx):
 async def remove_from_queue(ctx, position: int):
     if ctx.guild is None:
         return
-
-    state = get_state(ctx.guild.id)
-    with state["lock"]:
-        if position < 1 or position > len(state["queue"]):
-            removed = None
-        else:
-            removed = state["queue"].pop(position - 1)
-
-    if removed is None:
-        await bot_message(ctx, "❌ That queue position doesn't exist. Use `!queue` first.")
-    else:
-        await bot_message(ctx, f"🗑️ Removed **{song_title(removed)}** from the queue.")
+    try:
+        removed = await playback_controller.remove(ctx.guild, ctx.author, position)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
+        return
+    await bot_message(ctx, f"🗑️ Removed **{song_title(removed)}** from the queue.")
 
 
 @bot.command(name="clearqueue")
 async def clear_queue(ctx):
     if ctx.guild is None:
         return
-
-    state = get_state(ctx.guild.id)
-    with state["lock"]:
-        count = len(state["queue"])
-        state["queue"].clear()
-
+    try:
+        count = await playback_controller.clear(ctx.guild, ctx.author)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
+        return
     await bot_message(ctx, f"🧹 Cleared **{count}** requested song(s) from the queue.")
 
 
@@ -719,124 +494,68 @@ async def clear_queue(ctx):
 
 @bot.command(name="join")
 async def join(ctx):
-    voice_client = await ensure_voice_connection(ctx)
-    if voice_client:
-        await bot_message(ctx, f"🔊 Joined **{voice_client.channel.name}**")
+    try:
+        channel = await playback_controller.join(ctx.guild, ctx.author)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
+        return
+    await bot_message(ctx, f"🔊 Joined **{channel}**")
 
 
 @bot.command(name="leave")
 async def leave(ctx):
-    if ctx.guild is None or ctx.guild.voice_client is None:
+    try:
+        channel_name = await playback_controller.leave(ctx.guild, ctx.author)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
+        return
+    if channel_name is None:
         await bot_message(ctx, "❌ I'm not connected to a voice channel.")
         return
-
-    state = get_state(ctx.guild.id)
-    state["stop_requested"] = True
-    state["current_song"] = None
-
-    voice_client = ctx.guild.voice_client
-    if voice_client.is_playing() or voice_client.is_paused():
-        voice_client.stop()
-
-    channel_name = voice_client.channel.name
-    await voice_client.disconnect()
     await bot_message(ctx, f"👋 Disconnected from **{channel_name}**.")
+
+
+async def playback_action(ctx, action):
+    try:
+        result = await playback_controller.control(ctx.guild, ctx.author, action)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
+        return
+    messages = {"skip": "⏭️ Skipped.", "pause": f"⏸️ {RADIO_NAME} paused.",
+                "resume": f"▶️ {RADIO_NAME} resumed.", "stop": f"⏹️ {RADIO_NAME} stopped."}
+    await bot_message(ctx, messages[result])
 
 
 @bot.command(name="skip")
 async def skip(ctx):
-    if ctx.guild is None or ctx.guild.voice_client is None:
-        await bot_message(ctx, "❌ I'm not connected to voice.")
-        return
-
-    voice_client = ctx.guild.voice_client
-    state = get_state(ctx.guild.id)
-    source = state.get("audio_source")
-
-    if voice_client.is_playing() or voice_client.is_paused():
-        if voice_client.is_paused():
-            voice_client.resume()
-        if source:
-            source.request_skip()
-            await bot_message(ctx, "⏭️ Skipped.")
-        else:
-            voice_client.stop()
-            await bot_message(ctx, "⏭️ Skipped.")
-    else:
-        await bot_message(ctx, "❌ Nothing is currently playing.")
+    await playback_action(ctx, 'skip')
 
 
 @bot.command(name="pause")
 async def pause(ctx):
-    if ctx.guild and ctx.guild.voice_client and ctx.guild.voice_client.is_playing():
-        ctx.guild.voice_client.pause()
-        await bot_message(ctx, f"⏸️ {RADIO_NAME} paused.")
-    else:
-        await bot_message(ctx, "❌ Nothing is playing.")
+    await playback_action(ctx, 'pause')
 
 
 @bot.command(name="resume")
 async def resume(ctx):
-    if ctx.guild and ctx.guild.voice_client and ctx.guild.voice_client.is_paused():
-        ctx.guild.voice_client.resume()
-        await bot_message(ctx, f"▶️ {RADIO_NAME} resumed.")
-    else:
-        await bot_message(ctx, "❌ Nothing is paused.")
+    await playback_action(ctx, 'resume')
 
 
 @bot.command(name="stop")
 async def stop(ctx):
-    if ctx.guild is None or ctx.guild.voice_client is None:
-        await bot_message(ctx, "❌ I'm not connected to voice.")
-        return
-
-    voice_client = ctx.guild.voice_client
-    state = get_state(ctx.guild.id)
-
-    if voice_client.is_playing() or voice_client.is_paused():
-        state["stop_requested"] = True
-        state["current_song"] = None
-        voice_client.stop()
-        await bot_message(ctx, f"⏹️ {RADIO_NAME} stopped.")
-    else:
-        await bot_message(ctx, "❌ Nothing is currently playing.")
+    await playback_action(ctx, 'stop')
 
 
 @bot.command(name="shuffle")
 async def shuffle(ctx):
     if ctx.guild is None:
         return
-
-    state = get_state(ctx.guild.id)
-    if not state["stations"]:
-        await bot_message(
-            ctx,
-            "❌ No station is active yet. Start one with `!radio`.",
-        )
+    try:
+        result = await playback_controller.shuffle(ctx.guild, ctx.author)
+    except PlaybackError as error:
+        await bot_message(ctx, f"❌ {error}")
         return
-
-    voice_client = await ensure_voice_connection(ctx)
-    if voice_client is None:
-        return
-
-    state["stop_requested"] = True
-    if voice_client.is_playing() or voice_client.is_paused():
-        voice_client.stop()
-        await asyncio.sleep(0.4)
-
-    with state["lock"]:
-        state["playlist"] = build_playlist(state["stations"])
-        state["current_index"] = 0
-        state["current_song"] = None
-        state["stop_requested"] = False
-
-    await begin_playback(ctx.guild.id)
-
-    await bot_message(
-        ctx,
-        f"🔀 **{current_mode_name(state)}** reshuffled — "
-        f"**{len(state['playlist'])} songs**.",
-    )
+    await bot_message(ctx, f"🔀 **{result.mode}** reshuffled — **{result.track_count} songs**.")
 
 
 @bot.command(name="nowplaying", aliases=["np"])
@@ -844,21 +563,19 @@ async def nowplaying(ctx):
     if ctx.guild is None:
         return
 
-    state = get_state(ctx.guild.id)
-    current_song = state["current_song"]
+    snapshot = playback_controller.snapshot(ctx.guild)
+    current_song = snapshot.current_song
 
     if not current_song:
         await bot_message(ctx, f"📻 {RADIO_NAME} isn't playing anything.")
         return
 
     filename = os.path.basename(current_song)
-    status = "⏸️ Paused" if (
-        ctx.guild.voice_client and ctx.guild.voice_client.is_paused()
-    ) else "🎵 Playing"
+    status = "⏸️ Paused" if snapshot.paused else "🎵 Playing"
 
     await bot_message(
         ctx,
-        f"📻 **{current_mode_name(state)}**\n{status}: **{Path(filename).stem}**",
+        f"📻 **{snapshot.mode}**\n{status}: **{Path(filename).stem}**",
     )
 
 
@@ -887,14 +604,10 @@ async def status(ctx):
     voice_count = active_voice_instances()
 
     if ctx.guild:
-        state = get_state(ctx.guild.id)
-        local_mode = current_mode_name(state)
-        voice_name = (
-            ctx.guild.voice_client.channel.name
-            if ctx.guild.voice_client
-            else "Not connected"
-        )
-        queue_count = len(state["queue"])
+        snapshot = playback_controller.snapshot(ctx.guild)
+        local_mode = snapshot.mode
+        voice_name = snapshot.channel_name or "Not connected"
+        queue_count = len(snapshot.queue)
     else:
         local_mode = "N/A"
         voice_name = "N/A"
@@ -997,7 +710,6 @@ Use `!radio` to open the shared control panel. All commands below are optional s
 # INTERACTIVE PREFIX COMMAND MENUS
 # ============================================================
 
-QUEUE_LIMIT = 100
 MENU_TIMEOUT = 120
 PAGE_SIZE = 25
 
@@ -1023,21 +735,7 @@ async def menu_reply(interaction, message):
 
 
 def require_radio_voice(guild, member, *, connected=True, playing=False):
-    if guild is None:
-        raise ValueError("Use radio commands inside a Discord server.")
-    channel = getattr(getattr(member, "voice", None), "channel", None)
-    if not isinstance(channel, discord.VoiceChannel):
-        raise ValueError("Join a regular voice channel first.")
-    voice = guild.voice_client
-    if voice and voice.is_connected():
-        if voice.channel != channel:
-            raise ValueError("Join the radio's current voice channel first.")
-        if playing and not (voice.is_playing() or voice.is_paused()):
-            raise ValueError("Start a station or mix before requesting songs.")
-        return voice
-    if connected or playing:
-        raise ValueError("Start playback with !radio first.")
-    return None
+    return playback_controller.require_voice(guild, member, connected=connected, playing=playing)
 
 
 @bot.check
@@ -1054,21 +752,7 @@ async def protect_prefix_controls(ctx):
     return True
 
 
-def enqueue_track(guild_id, filepath, *, priority=False):
-    state = get_state(guild_id)
-    with state["lock"]:
-        if len(state["queue"]) >= QUEUE_LIMIT:
-            raise ValueError(f"The request queue is full ({QUEUE_LIMIT} songs).")
-        if priority:
-            state["queue"].insert(0, filepath)
-            position = 1
-        else:
-            state["queue"].append(filepath)
-            position = len(state["queue"])
-        source = state.get("audio_source")
-        transitioning = bool(source and source.next_source is not None)
-    duration_cache.prefetch([filepath])
-    return position, transitioning
+
 
 
 def station_options(selected=None, *, all_option=False):
@@ -1126,7 +810,7 @@ class StationView(RadioMenu):
     """One menu for single stations, custom mixes and all-station mixes."""
     def __init__(self, ctx):
         super().__init__(ctx)
-        self.selected = [key for key in get_state(self.guild_id)['stations'] if key in STATIONS]
+        self.selected = [key for key in playback_controller.snapshot(ctx.guild).stations if key in STATIONS]
         self.rebuild()
 
     def rebuild(self):
@@ -1207,12 +891,9 @@ class StationView(RadioMenu):
             await menu_reply(interaction, f"❌ {error}")
             return
         self.busy = True
-        mode = " + ".join(station_display_name(key) for key in keys)
-        if len(keys) > 1:
-            mode = "Mix: " + mode
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
-            await start_radio(MenuContext(interaction), keys, mode)
+            await start_radio(MenuContext(interaction), keys)
             await refresh_dashboard(interaction.guild)
         finally:
             await self.close_menu()
@@ -1337,19 +1018,22 @@ class SongView(RadioMenu):
         await self.submit(interaction, priority=True)
 
     async def submit(self, interaction, *, priority):
+        if self.busy:
+            await menu_reply(interaction, "This menu is processing a selection.")
+            return
         if self.selected is None:
             await menu_reply(interaction, "Choose a song first.")
             return
+        self.busy = True
+        key, path = self.selected
         try:
-            require_radio_voice(interaction.guild, interaction.user, playing=True)
-            key, path = self.selected
-            if path not in songs_in_station(key):
-                raise ValueError("That track was removed. Refresh the library and try again.")
-            position, transitioning = enqueue_track(self.guild_id, path, priority=priority)
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            position, transitioning = await playback_controller.enqueue(
+                interaction.guild, interaction.user, key, path, priority=priority)
         except ValueError as error:
+            self.busy = False
             await menu_reply(interaction, f"❌ {error}")
             return
-        self.busy = True
         action = "Play Next" if priority else f"queue position {position}"
         note = " A prepared crossfade will play before pending requests." if transitioning else ""
         try:
@@ -1408,24 +1092,17 @@ def panel_lock(guild_id):
 
 
 def panel_embed(guild):
-    state = get_state(guild.id)
-    voice = guild.voice_client
-    connected = bool(voice and voice.is_connected())
-    paused = connected and voice.is_paused()
-    playing = connected and voice.is_playing()
-    with state['lock']:
-        current = state['current_song'] if paused or playing else None
-        mode = current_mode_name(state)
-        queued = list(state['queue'])
-        source = state.get('audio_source')
-        transition = source.next_path if source and (playing or paused) else None
-        count = len(state['playlist'])
+    snapshot = playback_controller.snapshot(guild)
+    connected, paused, playing = snapshot.connected, snapshot.paused, snapshot.playing
+    current, mode, queued = snapshot.current_song, snapshot.mode, snapshot.queue
+    transition = snapshot.prepared_track if playing or paused else None
+    count = snapshot.playlist_count
     status = 'Paused' if paused else 'On air' if playing else 'Ready / stopped' if connected else 'Offline'
     embed = discord.Embed(title=f'📻 {RADIO_NAME}'[:256],
                           description='Choose your stations, request a song or control playback below.',
                           color=0x8254C7)
     embed.add_field(name='Status', value=status, inline=True)
-    embed.add_field(name='Voice channel', value=safe_title(voice.channel.name)[:200] if connected else 'Not connected', inline=True)
+    embed.add_field(name='Voice channel', value=safe_title(snapshot.channel_name or "Unknown")[:200] if connected else 'Not connected', inline=True)
     embed.add_field(name='Now playing', value=safe_title(song_title(current))[:250] if current else 'Nothing playing', inline=False)
     embed.add_field(name='Station / Mix', value=safe_title(mode)[:500], inline=False)
     upcoming = []
@@ -1537,6 +1214,7 @@ class QueueView(RadioMenu):
 
     def __init__(self, ctx):
         super().__init__(ctx)
+        self.guild = ctx.guild
         self.page = 0
         self.selected = None
         self.confirm_clear = False
@@ -1544,11 +1222,9 @@ class QueueView(RadioMenu):
 
     def rebuild(self):
         self.clear_items()
-        state = get_state(self.guild_id)
-        with state['lock']:
-            self.snapshot = tuple(state['queue'])
-            source = state.get('audio_source')
-            self.transition = source.next_path if source else None
+        snapshot = playback_controller.snapshot(self.guild)
+        self.snapshot = snapshot.queue
+        self.transition = snapshot.prepared_track
         self.pages = max(1, (len(self.snapshot) + self.PAGE - 1)//self.PAGE)
         self.page = min(max(0, self.page), self.pages-1)
         start = self.page * self.PAGE
@@ -1588,7 +1264,10 @@ class QueueView(RadioMenu):
 
     async def redraw(self, interaction):
         self.rebuild()
-        await interaction.response.edit_message(content=self.content(), view=self)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(content=self.content(), view=self)
+        else:
+            await interaction.response.edit_message(content=self.content(), view=self)
 
     async def choose(self, interaction):
         self.selected = int(self.selector.values[0])
@@ -1618,20 +1297,30 @@ class QueueView(RadioMenu):
         await self.redraw(interaction)
 
     async def remove(self, interaction):
+        if self.busy:
+            await menu_reply(interaction, 'This menu is processing a selection.')
+            return
+        self.busy = True
         try:
             require_radio_voice(interaction.guild, interaction.user)
-            state = get_state(self.guild_id)
-            with state['lock']:
-                if self.selected is None or tuple(state['queue']) != self.snapshot or self.selected >= len(self.snapshot):
-                    raise ValueError('The queue changed. Refresh and select the request again.')
-                state['queue'].pop(self.selected)
+            if self.selected is None:
+                raise ValueError('The queue changed. Refresh and select the request again.')
+            position, expected = self.selected + 1, self.snapshot
+            await interaction.response.defer()
+            await playback_controller.remove(interaction.guild, interaction.user,
+                                             position, expected=expected)
+            await self.refresh(interaction)
+            await refresh_dashboard(interaction.guild)
         except ValueError as error:
             await menu_reply(interaction, str(error))
-            return
-        await self.refresh(interaction)
-        await refresh_dashboard(interaction.guild)
+        finally:
+            self.busy = False
 
     async def clear(self, interaction):
+        if self.busy:
+            await menu_reply(interaction, 'This menu is processing a selection.')
+            return
+        self.busy = True
         try:
             require_radio_voice(interaction.guild, interaction.user)
             if not self.confirm_clear:
@@ -1646,16 +1335,15 @@ class QueueView(RadioMenu):
                         item.disabled = True
                 await interaction.response.edit_message(content=self.content(), view=self)
                 return
-            state = get_state(self.guild_id)
-            with state['lock']:
-                if tuple(state['queue']) != self.snapshot:
-                    raise ValueError('The queue changed. Refresh before clearing it.')
-                state['queue'].clear()
+            expected = self.snapshot
+            await interaction.response.defer()
+            await playback_controller.clear(interaction.guild, interaction.user, expected=expected)
+            await self.refresh(interaction)
+            await refresh_dashboard(interaction.guild)
         except ValueError as error:
             await menu_reply(interaction, str(error))
-            return
-        await self.refresh(interaction)
-        await refresh_dashboard(interaction.guild)
+        finally:
+            self.busy = False
 
     async def cancel(self, interaction):
         await interaction.response.defer()
@@ -1814,12 +1502,14 @@ class DashboardView(discord.ui.View):
             await menu_reply(interaction, str(error))
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await bot.get_command(command).callback(MenuContext(interaction))
+        if command == 'toggle_pause':
+            await playback_action(MenuContext(interaction), command)
+        else:
+            await bot.get_command(command).callback(MenuContext(interaction))
         await refresh_dashboard(interaction.guild)
 
     async def pause(self, interaction):
-        voice = interaction.guild.voice_client
-        await self.playback(interaction, 'resume' if voice and voice.is_paused() else 'pause')
+        await self.playback(interaction, 'toggle_pause')
 
     async def skip(self, interaction):
         await self.playback(interaction, 'skip')
@@ -1874,12 +1564,8 @@ async def run_radio(stop_event=None):
             else:
                 for state in guild_states.values():
                     state["stop_requested"] = True
-                for voice_client in list(bot.voice_clients):
-                    try:
-                        voice_client.stop()
-                        await asyncio.wait_for(voice_client.disconnect(force=True), timeout=5)
-                    except Exception as error:
-                        log(f"Voice cleanup: {error}")
+                await playback_controller.close()
+                await voice_manager.close()
                 if panel_task is not None:
                     panel_task.cancel()
                     await asyncio.gather(panel_task, return_exceptions=True)
@@ -1890,6 +1576,11 @@ async def run_radio(stop_event=None):
         finally:
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
+            if not voice_manager.closing:
+                for state in guild_states.values():
+                    state["stop_requested"] = True
+                await playback_controller.close()
+                await voice_manager.close()
     return EXIT_CODE
 
 

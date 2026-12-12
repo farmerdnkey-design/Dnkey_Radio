@@ -1,7 +1,7 @@
-# Core refactor Phase 2 — complete development source
+# Core refactor Phase 4 — complete development source
 
-Built from the complete Phase 1 package that passed creator-reported Windows and live acceptance testing. Preserves branding, tray support and all existing CFFI/path packaging fixes. Includes the extracted PCM audio engine, a thin Discord adapter and new regression tests. See `CORE_REFACTOR_02.md` for validation and scope.
+Baseline: conditionally accepted Phase 3 (single test guild; live multi-guild tests deferred). New shared playback controller and Discord adapters, 29 new tests plus 48 existing tests, all prior packaging fixes. See `CORE_REFACTOR_04.md` for scope and acceptance tests.
 
-Extract into a new empty development directory, leaving the tested Phase 1 and stable production folders intact. Run `Build Dnkey Radio.bat` using the same known-working Python executable and FFmpeg distribution folder. The package contains source only, not Python, FFmpeg binaries or an executable. Configure only your development bot token in the resulting release and stop the old development bot instance first if using its token. Production may continue running with its separate token.
+Extract into a NEW development folder. Run `Build Dnkey Radio.bat` with the same known-working Python executable and FFmpeg distribution directory. Source only: Python and FFmpeg binaries are not included. Configure the DEV token only; stop the earlier DEV worker first. Preserve separate private configuration, guild settings and logs. Production with a separate token may stay running. Confirm `Playback controller import: PASS` in worker diagnostics.
 
-Local tests: `python -m unittest discover -s tests -v` (the WAV integration is skipped if FFmpeg/FFprobe are not on PATH). Windows build and live playback still require verification. Commit source files, not ZIPs, tokens, logs, music or builds. Compare against any independent GitHub changes before replacing files.
+Local tests: `python -m unittest discover -s tests -v` (real WAV integration requires FFmpeg and FFprobe on PATH). Windows build and live Discord tests are pending. Commit source files, not ZIPs, credentials, logs, music or builds. Compare against independent GitHub changes before replacing files. Preserve the Phase 3 build for rollback.

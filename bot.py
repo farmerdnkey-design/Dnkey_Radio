@@ -2,10 +2,8 @@ import asyncio
 import json
 import os
 import random
-import subprocess
 import sys
 import threading
-from array import array
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -16,6 +14,7 @@ from discord.ext import commands
 from config_loader import ConfigError, load_config
 from runtime_paths import BASE_DIR, MUSIC_ROOT
 from music_library import FolderMusicLibrary, SUPPORTED_FORMATS, song_title
+from audio_engine import BackgroundDurationCache, CrossfadeAudioEngine, get_audio_duration
 
 
 # ============================================================
@@ -183,6 +182,7 @@ songs_in_station = library.songs_in_station
 build_playlist = library.build_playlist
 station_display_name = library.station_display_name
 search_library = library.search_library
+duration_cache = BackgroundDurationCache(lambda path: get_audio_duration(path, log=log))
 
 
 def current_mode_name(state):
@@ -194,309 +194,50 @@ def current_mode_name(state):
     return "Mix: " + " + ".join(station_display_name(key) for key in stations)
 
 
-def get_audio_duration(filepath):
-    try:
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                filepath,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return max(0.0, float(result.stdout.strip()))
-    except Exception as error:
-        log(f"Could not read duration for '{filepath}': {error}")
-        return 0.0
-
-
 def pop_next_track(guild_id):
     state = get_state(guild_id)
 
     with state["lock"]:
         if state["queue"]:
-            return state["queue"].pop(0)
-
-        if not state["playlist"]:
+            filepath = state["queue"].pop(0)
+        elif not state["playlist"]:
             return None
+        else:
+            if state["current_index"] >= len(state["playlist"]):
+                random.shuffle(state["playlist"])
+                if len(state["playlist"]) > 1 and state["playlist"][0] == state["current_song"]:
+                    state["playlist"][0], state["playlist"][1] = state["playlist"][1], state["playlist"][0]
+                log(f"Guild {guild_id}: playlist reshuffled.")
+                state["current_index"] = 0
+            filepath = state["playlist"][state["current_index"]]
+            state["current_index"] += 1
+        index = state["current_index"]
+        upcoming = state["queue"][:3] + state["playlist"][index:index + 3]
 
-        if state["current_index"] >= len(state["playlist"]):
-            random.shuffle(state["playlist"])
-            if len(state["playlist"]) > 1 and state["playlist"][0] == state["current_song"]:
-                state["playlist"][0], state["playlist"][1] = state["playlist"][1], state["playlist"][0]
-            state["current_index"] = 0
-            log(f"Guild {guild_id}: playlist reshuffled.")
-
-        filepath = state["playlist"][state["current_index"]]
-        state["current_index"] += 1
-        return filepath
+    # Prefetch metadata only. Never consume queue entries ahead of playback.
+    duration_cache.prefetch([filepath, *upcoming])
+    return filepath
 
 
 # ============================================================
 # TRUE CROSSFADE AUDIO SOURCE
 # ============================================================
 
-class CrossfadeAudioSource(discord.AudioSource):
-    """
-    Continuous PCM source that decodes two tracks during the transition and
-    linearly mixes their PCM samples for a true overlap crossfade.
-    """
-
-    FRAME_SECONDS = 0.020
+class CrossfadeAudioSource(CrossfadeAudioEngine, discord.AudioSource):
+    """Adapt the independent PCM engine to Discord's AudioSource contract."""
 
     def __init__(self, guild_id):
-        self.guild_id = guild_id
-        self.state = get_state(guild_id)
-        self.fade_seconds = CROSSFADE_SECONDS if CROSSFADE_ENABLED else 0.0
-        self.fade_frames = max(0, int(self.fade_seconds / self.FRAME_SECONDS))
-
-        self.current_path = None
-        self.current_source = None
-        self.current_duration = 0.0
-        self.current_total_frames = 0
-        self.current_frame = 0
-
-        self.next_path = None
-        self.next_source = None
-        self.next_duration = 0.0
-        self.next_frame = 0
-
-        self.skip_requested = False
-        self.closed = False
-
-        self._load_first_track()
-
-    def is_opus(self):
-        return False
-
-    def _new_ffmpeg_source(self, filepath):
-        return discord.FFmpegPCMAudio(
-            filepath,
-            before_options="-nostdin",
-            options="-vn",
+        super().__init__(
+            guild_id,
+            state=get_state(guild_id),
+            next_track=pop_next_track,
+            source_factory=lambda filepath: discord.FFmpegPCMAudio(
+                filepath, before_options="-nostdin", options="-vn",
+            ),
+            duration_reader=duration_cache.get,
+            log=log,
+            fade_seconds=CROSSFADE_SECONDS if CROSSFADE_ENABLED else 0.0,
         )
-
-    def _load_first_track(self):
-        filepath = pop_next_track(self.guild_id)
-        if filepath:
-            self._set_current(filepath)
-
-    def _set_current(self, filepath, source=None, duration=None, frame_index=0):
-        self.current_path = filepath
-        self.current_source = source or self._new_ffmpeg_source(filepath)
-        self.current_duration = duration if duration is not None else get_audio_duration(filepath)
-        self.current_total_frames = (
-            max(1, int(self.current_duration / self.FRAME_SECONDS))
-            if self.current_duration > 0
-            else 0
-        )
-        self.current_frame = frame_index
-
-        with self.state["lock"]:
-            self.state["current_song"] = filepath
-
-        log(f"Guild {self.guild_id}: now playing {os.path.basename(filepath)}")
-
-    def _prepare_next(self):
-        if self.next_source is not None:
-            return True
-
-        filepath = pop_next_track(self.guild_id)
-        if not filepath:
-            return False
-
-        try:
-            self.next_path = filepath
-            self.next_source = self._new_ffmpeg_source(filepath)
-            self.next_duration = get_audio_duration(filepath)
-            self.next_frame = 0
-            log(
-                f"Guild {self.guild_id}: crossfade prepared -> "
-                f"{os.path.basename(filepath)}"
-            )
-            return True
-        except Exception as error:
-            log(f"Guild {self.guild_id}: could not prepare next track: {error}")
-            self._cleanup_next()
-            return False
-
-    def request_skip(self):
-        self.skip_requested = True
-
-    def _cleanup_source(self, source):
-        if source is not None:
-            try:
-                source.cleanup()
-            except Exception:
-                pass
-
-    def _cleanup_current(self):
-        self._cleanup_source(self.current_source)
-        self.current_source = None
-
-    def _cleanup_next(self):
-        self._cleanup_source(self.next_source)
-        self.next_source = None
-        self.next_path = None
-        self.next_duration = 0.0
-        self.next_frame = 0
-
-    def _promote_next(self):
-        if self.next_source is None or self.next_path is None:
-            return False
-
-        self._cleanup_current()
-
-        filepath = self.next_path
-        source = self.next_source
-        duration = self.next_duration
-        frame_index = self.next_frame
-
-        self.next_path = None
-        self.next_source = None
-        self.next_duration = 0.0
-        self.next_frame = 0
-
-        self._set_current(
-            filepath,
-            source=source,
-            duration=duration,
-            frame_index=frame_index,
-        )
-        return True
-
-    @staticmethod
-    def _normalize_frame(frame, size):
-        if not frame:
-            return b"\x00" * size
-        if len(frame) < size:
-            return frame + (b"\x00" * (size - len(frame)))
-        if len(frame) > size:
-            return frame[:size]
-        return frame
-
-    @staticmethod
-    def _mix_pcm(frame_a, frame_b, alpha):
-        size = max(len(frame_a), len(frame_b), 3840)
-        if size % 2:
-            size += 1
-
-        frame_a = CrossfadeAudioSource._normalize_frame(frame_a, size)
-        frame_b = CrossfadeAudioSource._normalize_frame(frame_b, size)
-
-        samples_a = array("h")
-        samples_b = array("h")
-        samples_a.frombytes(frame_a)
-        samples_b.frombytes(frame_b)
-
-        gain_a = 1.0 - alpha
-        gain_b = alpha
-        mixed = array("h")
-
-        for a, b in zip(samples_a, samples_b):
-            value = int((a * gain_a) + (b * gain_b))
-            if value > 32767:
-                value = 32767
-            elif value < -32768:
-                value = -32768
-            mixed.append(value)
-
-        return mixed.tobytes()
-
-    def _hard_advance(self):
-        self._cleanup_next()
-        filepath = pop_next_track(self.guild_id)
-
-        if not filepath:
-            self._cleanup_current()
-            self.current_path = None
-            with self.state["lock"]:
-                self.state["current_song"] = None
-            return False
-
-        self._cleanup_current()
-        self._set_current(filepath)
-        return True
-
-    def read(self):
-        if self.closed or self.state["stop_requested"]:
-            return b""
-
-        if self.current_source is None:
-            if not self._hard_advance():
-                return b""
-
-        if self.skip_requested:
-            self.skip_requested = False
-            if self.next_source is not None:
-                self._promote_next()
-            elif not self._hard_advance():
-                return b""
-
-        # Start decoding the next track when we enter the fade window.
-        fade_start_frame = max(0, self.current_total_frames - self.fade_frames)
-        in_fade_window = (
-            self.fade_frames > 0
-            and self.current_total_frames > 0
-            and self.current_frame >= fade_start_frame
-        )
-
-        if in_fade_window:
-            self._prepare_next()
-
-        current_data = self.current_source.read()
-
-        # Decoder reached EOF before our duration estimate.
-        if not current_data:
-            if self.next_source is not None:
-                self._promote_next()
-                return self.read()
-
-            if not self._hard_advance():
-                return b""
-            return self.read()
-
-        self.current_frame += 1
-
-        if self.next_source is not None and in_fade_window:
-            next_data = self.next_source.read()
-
-            if next_data:
-                self.next_frame += 1
-                fade_position = max(0, self.current_frame - fade_start_frame)
-                alpha = min(1.0, fade_position / max(1, self.fade_frames))
-                output = self._mix_pcm(current_data, next_data, alpha)
-            else:
-                # If the next file is bad/empty, drop it and keep playing current.
-                self._cleanup_next()
-                output = current_data
-        else:
-            output = current_data
-
-        # Once the current track reaches the estimated end, the already-decoded
-        # next track becomes current without stopping the Discord voice player.
-        if (
-            self.current_total_frames > 0
-            and self.current_frame >= self.current_total_frames
-            and self.next_source is not None
-        ):
-            self._promote_next()
-
-        return output
-
-    def cleanup(self):
-        self.closed = True
-        self._cleanup_current()
-        self._cleanup_next()
-        with self.state["lock"]:
-            if self.state.get("audio_source") is self:
-                self.state["audio_source"] = None
-                self.state["current_song"] = None
 
 
 # ============================================================
@@ -624,6 +365,7 @@ async def begin_playback(guild_id):
     def after_playback(error):
         if error:
             log(f"Guild {guild_id}: voice playback error: {error}")
+        log(f"Guild {guild_id}: audio player ended (stop_requested={state['stop_requested']}, error={type(error).__name__ if error else 'none'}).")
         source.cleanup()
 
     try:
@@ -712,6 +454,7 @@ async def on_ready():
     for command in sorted(bot.commands, key=lambda cmd: cmd.name):
         log(f"  !{command.name}")
 
+    log("Audio duration cache: background probing enabled.")
     log(f"{RADIO_NAME} is ready.")
 
 
@@ -1324,7 +1067,8 @@ def enqueue_track(guild_id, filepath, *, priority=False):
             position = len(state["queue"])
         source = state.get("audio_source")
         transitioning = bool(source and source.next_source is not None)
-        return position, transitioning
+    duration_cache.prefetch([filepath])
+    return position, transitioning
 
 
 def station_options(selected=None, *, all_option=False):
@@ -2165,6 +1909,7 @@ def main(stop_event=None):
         import traceback
         traceback.print_exc()
     finally:
+        duration_cache.close()
         log(f"{RADIO_NAME} exiting with code {code}.")
     return code
 
